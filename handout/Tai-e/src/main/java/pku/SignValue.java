@@ -22,7 +22,8 @@ public enum SignValue {
     private boolean isNonPositive() {
         return this == NEGATIVE || this == ZERO || this == NONE_POSITIVE;
     }
-
+    
+    //合并
     public SignValue join(SignValue other) {
         if (this == BOTTOM) return other;
         if (other == BOTTOM) return this;
@@ -31,6 +32,21 @@ public enum SignValue {
         if (this.isNonPositive() && other.isNonPositive()) return NONE_POSITIVE;
         return ANYTHING;
     }
+
+    //分支
+    public SignValue meet(SignValue other){
+        if (this == other) return this;
+        if (this == ANYTHING) return  other;
+        if (other == ANYTHING ) return  this;
+        if (this == BOTTOM || other == BOTTOM) return BOTTOM;
+        if ((this == POSITIVE && other == NONE_NEGATIVE) || (this == NONE_NEGATIVE && other == POSITIVE)) return  POSITIVE;
+        if ((this == NEGATIVE && other == NONE_POSITIVE) || (this == NONE_POSITIVE && other == NEGATIVE)) return  NEGATIVE;
+        if ((this == NONE_NEGATIVE && other == NONE_POSITIVE) || (this == NONE_POSITIVE && other == NONE_NEGATIVE)) return  ZERO;
+        if ((this == ZERO && (other == NONE_NEGATIVE || other == NONE_POSITIVE))
+            ||(other == ZERO &&(this == NONE_NEGATIVE || this == NONE_POSITIVE))) return ZERO;
+        return  BOTTOM;
+    }
+
     public SignValue negate() {
         if (this == POSITIVE) return NEGATIVE;
         if (this == NEGATIVE) return POSITIVE;
