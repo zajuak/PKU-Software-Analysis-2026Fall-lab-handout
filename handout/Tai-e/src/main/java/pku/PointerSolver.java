@@ -18,12 +18,22 @@ import pascal.taie.ir.stmt.LoadField;
 import pascal.taie.ir.stmt.StoreField;
 import pascal.taie.ir.stmt.LoadArray;
 import pascal.taie.ir.stmt.StoreArray;
+import pascal.taie.language.classes.JMethod;
+import pascal.taie.ir.exp.InvokeInstanceExp;
 
 
 public final class PointerSolver {
 
     // 能保存指向集合的位置。
     private interface Pointer {}
+    //上下文
+    private record Context(Invoke older, Invoke recent) {
+        Context push(Invoke call) {
+            return new Context(recent, call);
+        }
+    }
+    //空上下文
+    private static final Context EMPTY_CONTEXT = new Context(null, null);
     //局部变量
     private record Local(Context context, Var var) implements Pointer {}
     //静态
@@ -34,6 +44,8 @@ public final class PointerSolver {
     private record ArrayElement(New object) implements Pointer {}
     // 一条尚待处理的新发现：pointer 可以指向 object。
     private record PointEvent(Pointer pointer, New object) {}
+    //方法实例
+    private record MethodInstance(JMethod method, Context context) {}
 
     // 每个位置可能指向哪些抽象对象。
     private final Map<Pointer, Set<New>> pointsTo = new HashMap<>();
@@ -44,8 +56,20 @@ public final class PointerSolver {
     // 每条分配语句对应的alloc 编号。
     private final Map<New, Integer> allocationIds = new HashMap<>();
     // 查询编号对应的变量。
-    private final Map<Integer, Var> queries = new HashMap<>();
+    private final Map<Integer, Set<Local>> queries = new HashMap<>();
+    
+    private final ArrayDeque<MethodInstance> methodWorklist = new ArrayDeque<>();
 
+    private final Set<MethodInstance> discoveredMethods = new HashSet<>();
+
+    private final CallTargetResolver callTargetResolver = new CallTargetResolver();
+
+    private void enqueueMethod(JMethod method, Context context) {
+        MethodInstance instance = new MethodInstance(method, context);
+        if (discoveredMethods.add(instance)) {
+            methodWorklist.addLast(instance);
+        }
+    }
     private Set<New> getPointsTo(Pointer pointer) {
         Set<New> result = pointsTo.get(pointer);
         if (result == null) {
@@ -85,6 +109,7 @@ public final class PointerSolver {
             if (event.pointer() instanceof Local local) {
                 Var base = local.var();
                 New object = event.object();
+                Context context = local.context();
 
                 // base.f = value
                 for (StoreField store : base.getStoreFields()) {
@@ -92,7 +117,7 @@ public final class PointerSolver {
                         continue;
                     }
                     JField field = store.getFieldRef().resolve();
-                    addEdge(new Local(store.getRValue()), new InstanceField(object, field));
+                    addEdge(new Local(context, store.getRValue()), new InstanceField(object, field));
                 }
 
                 // result = base.f
@@ -101,7 +126,7 @@ public final class PointerSolver {
                         continue;
                     }
                     JField field = load.getFieldRef().resolve();
-                    addEdge(new InstanceField(object, field), new Local(load.getLValue()));
+                    addEdge(new InstanceField(object, field), new Local(context, load.getLValue()));
                 }
 
                 // base[index] = value
@@ -109,7 +134,7 @@ public final class PointerSolver {
                     if (!(store.getRValue().getType() instanceof ReferenceType)) {
                         continue;
                     }
-                    addEdge(new Local(store.getRValue()), new ArrayElement(object));
+                    addEdge(new Local(context, store.getRValue()), new ArrayElement(object));
                 }
 
                 // result = base[index]
@@ -117,20 +142,54 @@ public final class PointerSolver {
                     if (!(load.getLValue().getType() instanceof ReferenceType)) {
                         continue;
                     }
-                    addEdge(new ArrayElement(object), new Local(load.getLValue()));
+                    addEdge(new ArrayElement(object), new Local(context, load.getLValue()));
                 }
             }
         }
     }
 
+    private void processCall(Invoke call, Context callerContext, JMethod target) {
+        Context calleeContext = callerContext.push(call);
+        enqueueMethod(target, calleeContext);
+        var calleeIR = target.getIR();
+        var exp = call.getInvokeExp();
+
+        //接收对象 -> 被调用者的this
+        if (exp instanceof InvokeInstanceExp instanceExp) {
+            addEdge(new Local(callerContext, instanceExp.getBase()), new Local(calleeContext, calleeIR.getThis()));
+        }
+
+        // 实参 -> 形参
+        for (int i = 0; i < exp.getArgCount(); i++) {
+            Var argument = exp.getArg(i);
+            Var parameter = calleeIR.getParam(i);
+            if (parameter.getType() instanceof ReferenceType) {
+                addEdge(new Local(callerContext, argument), new Local(calleeContext, parameter));
+            }
+        }
+
+        // 被调用者的返回变量 -> 调用结果
+        Var result = call.getResult();
+        if (result != null && result.getType() instanceof ReferenceType) {
+            for (Var returned : calleeIR.getReturnVars()) {
+                addEdge(new Local(calleeContext, returned), new Local(callerContext, result));
+            }
+        }
+    }
+
     public CourseResult solve() {
-        scanMain();
+        enqueueMethod(World.get().getMainMethod(), EMPTY_CONTEXT);
+        while (! methodWorklist.isEmpty()) {
+            MethodInstance instance = methodWorklist.removeFirst();
+            scanMethod(instance);
+        }
         propagate();
         return collectResults();
     }
         
-    private void scanMain() {
-        var ir = World.get().getMainMethod().getIR();
+    private void scanMethod(MethodInstance instance) {
+        Context context = instance.context();
+        var ir = instance.method().getIR();
         Integer pendingAllocation = null;
         for (var stmt : ir) {
             if (stmt instanceof Invoke call && call.getMethodRef().getDeclaringClass().getName().equals("benchmark.internal.Benchmark")) {
@@ -141,7 +200,13 @@ public final class PointerSolver {
                 }
                 else if (name.equals("test")) {
                     int id =((IntLiteral) exp.getArg(0).getConstValue()).getValue();
-                    queries.put(id, exp.getArg(1));
+                    queries.computeIfAbsent(id, key -> new HashSet<>()).add(new Local(context, exp.getArg(1)));
+                }
+                continue;
+            }
+            if(stmt instanceof Invoke call) {
+                for (JMethod target : callTargetResolver.resolve(call)) {
+                    processCall(call, context, target);
                 }
                 continue;
             }
@@ -150,18 +215,18 @@ public final class PointerSolver {
                     allocationIds.put(allocation, pendingAllocation);
                     pendingAllocation = null;
                 }
-                addPoint(new Local(allocation.getLValue()),allocation);
+                addPoint(new Local(context, allocation.getLValue()),allocation);
             } 
             else if (stmt instanceof Copy copy && copy.getLValue().getType() instanceof ReferenceType) {
-                addEdge(new Local(copy.getRValue()), new Local(copy.getLValue()));
+                addEdge(new Local(context, copy.getRValue()), new Local(context, copy.getLValue()));
             }
             else if (stmt instanceof LoadField load && load.isStatic() && load.getLValue().getType() instanceof ReferenceType) {
                 JField field = load.getFieldRef().resolve();
-                addEdge(new StaticField(field), new Local(load.getLValue()));
+                addEdge(new StaticField(field), new Local(context, load.getLValue()));
                 }
             else if (stmt instanceof StoreField store && store.isStatic() && store.getRValue().getType() instanceof ReferenceType) {
                 JField field = store.getFieldRef().resolve();
-                addEdge(new Local(store.getRValue()), new StaticField(field));
+                addEdge(new Local(context, store.getRValue()), new StaticField(field));
             }
         }
     }
@@ -170,15 +235,14 @@ public final class PointerSolver {
         CourseResult result = new CourseResult();
         for (var query : queries.entrySet()) {
             int queryId = query.getKey();
-            Var variable = query.getValue();
-
             Set<Integer> ids = new HashSet<>();
 
-            for (New object : getPointsTo(new Local(variable))) {
-                Integer allocationId = allocationIds.get(object);
-
-                if (allocationId != null) {
-                    ids.add(allocationId);
+            for (Local v : query.getValue()){
+                for (New object : getPointsTo(v)) {
+                    Integer allocationId = allocationIds.get(object);
+                    if (allocationId != null) {
+                        ids.add(allocationId);
+                    }
                 }
             }
 
