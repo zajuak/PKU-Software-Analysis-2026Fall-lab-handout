@@ -12,10 +12,33 @@ import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.IntLiteral;
 import pascal.taie.ir.stmt.Invoke;
 import pascal.taie.ir.stmt.Stmt;
+import pascal.taie.ir.exp.Var;
+import pascal.taie.ir.exp.InstanceFieldAccess;
+import pascal.taie.ir.exp.NewInstance;
+import pascal.taie.ir.stmt.New;
+import pascal.taie.ir.stmt.LoadField;
+import pascal.taie.ir.stmt.StoreField;
+import pascal.taie.language.classes.JClass;
+import pascal.taie.language.classes.JField;
+import pascal.taie.language.type.IntType;
+import pku.PointerSolver.HeapObject;
 
 public final class TrivialSolver {
     private final CallSolver callSolver = new CallSolver();
 
+    private final PointerSolver pointerSolver;
+
+    public TrivialSolver() {
+        this(null);
+    }
+
+    TrivialSolver(PointerSolver pointerSolver) {
+        this.pointerSolver = pointerSolver;
+    }
+
+    boolean sameResultAs(TrivialSolver other) {
+        return callSolver.sameResultAs(other.callSolver);
+    }
     public CourseResult solve() {
         callSolver.initialize(World.get().getMainMethod());
         while (callSolver.hasPending()) {
@@ -80,7 +103,7 @@ public final class TrivialSolver {
             SignFact newOut = newIn.copy();
             if (stmt instanceof Invoke call) {
                 callSolver.transferCall(call, newOut, caller);
-            } else {
+            } else if (!transferHeap(stmt, newOut, caller.instance().context())){
                 StmtSolver.transfer(stmt, newOut);
             }
 
@@ -108,4 +131,76 @@ public final class TrivialSolver {
             case ANYTHING, BOTTOM -> "+-0";
         };
     }
+
+    boolean isReachable(MethodInstance instance, Stmt stmt) {
+        SignFact fact = callSolver.factBefore(instance, stmt);
+        return fact != null && fact.isReachable();
+    }
+
+    SignValue signBefore(MethodInstance instance, Stmt stmt, Var variable) {
+        SignFact fact = callSolver.factBefore(instance, stmt);
+        if (fact == null || !fact.isReachable()) {
+            return SignValue.BOTTOM;
+        }
+        return StmtSolver.operandSign(variable, fact);
+    }
+
+    //处理整数堆
+    private boolean transferHeap(Stmt stmt, SignFact fact, AnalysisContext context) {
+        if (!fact.isReachable())  return true;
+        //分配普通对象初始化
+        if (stmt instanceof New allocationStmt && allocationStmt.getRValue() instanceof NewInstance allocation) {
+            HeapObject object = new HeapObject(allocationStmt, 0);
+            fact.recordAllocation(object);
+            boolean singleton = fact.isSingletonObject(object);
+
+            for (JClass type = allocation.getType().getJClass(); type != null; type = type.getSuperClass()) {
+                for (JField field : type.getDeclaredFields()) {
+                    if (field.isStatic() || field.getType() != IntType.INT) continue;       
+                    if (singleton) {
+                        fact.updateField(object, field, SignValue.ZERO);
+                    } 
+                    else {
+                        fact.joinField(object, field, SignValue.ZERO);
+                    }
+                }
+            }
+            return true;
+        }       
+        if (pointerSolver == null) {
+            return false;
+        }
+
+        //写整数域 base.n = value
+        if (stmt instanceof StoreField store && !store.isStatic() && store.getFieldRef().getType() == IntType.INT) {
+            InstanceFieldAccess access = (InstanceFieldAccess) store.getFieldAccess();
+            Set<HeapObject> owners = pointerSolver.pointsTo(context, access.getBase());
+            JField field = store.getFieldRef().resolve();
+            SignValue value = StmtSolver.operandSign(store.getRValue(), fact);
+
+            for (HeapObject object : owners) {
+                if (owners.size() == 1 && fact.isSingletonObject(object)) {
+                    fact.updateField(object, field, value);
+                } 
+                else {
+                    fact.joinField(object, field, value);
+                }
+            }
+            return true;
+        }
+        // 读实例整数域：result = base.n。
+        if (stmt instanceof LoadField load && !load.isStatic() && load.getFieldRef().getType() == IntType.INT) {
+            InstanceFieldAccess access = (InstanceFieldAccess) load.getFieldAccess();
+            JField field = load.getFieldRef().resolve();
+            SignValue value = SignValue.BOTTOM;
+            Set<HeapObject> owners = pointerSolver.pointsTo(context, access.getBase());
+            for (HeapObject object : owners) {
+                value = value.join(fact.getField(object, field));
+            }
+            fact.update(load.getLValue(), value);
+            return true;
+        }
+        return false;
+    }
+
 }

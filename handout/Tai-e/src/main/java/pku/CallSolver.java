@@ -1,7 +1,6 @@
 package pku;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -13,20 +12,19 @@ import pascal.taie.ir.stmt.Invoke;
 import pascal.taie.ir.stmt.Return;
 import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.ReferenceType;
 
 final class CallSolver {
-    private static final int CONTEXT_LENGTH = 3;
-    private record MethodContext(JMethod method, List<Invoke> callSites) { }
-
     static final class MethodState {
-        private final MethodContext context;
+        private final MethodInstance context;
         private final SignFact entry = new SignFact();
         private final Set<MethodState> callers = new HashSet<>();
         private Map<Stmt, SignFact> in = Map.of();
         private SignValue returnSign = SignValue.BOTTOM;
         private boolean returnsNormally;
+        private SignFact returnHeap = new SignFact();
 
-        private MethodState(MethodContext context) {
+        private MethodState(MethodInstance context) {
             this.context = context;
         }
 
@@ -41,18 +39,23 @@ final class CallSolver {
         Map<Stmt, SignFact> in() {
             return in;
         }
+
+        MethodInstance instance() {
+            return context;
+        }
     }
 
-    private final Map<MethodContext, MethodState> methods = new HashMap<>();
+    private final Map<MethodInstance, MethodState> methods = new HashMap<>();
     private final ArrayDeque<MethodState> worklist = new ArrayDeque<>();
     private final Set<MethodState> queued = new HashSet<>();
+    private final CallTargetResolver callTargetResolver = new CallTargetResolver();
 
     void initialize(JMethod mainMethod) {
         methods.clear();
         worklist.clear();
         queued.clear();
 
-        var context = new MethodContext(mainMethod, List.of());
+        var context = new MethodInstance(mainMethod, AnalysisContext.EMPTY);
         var state = new MethodState(context);
         state.entry.markReachable();
         methods.put(context, state);
@@ -73,6 +76,27 @@ final class CallSolver {
         return List.copyOf(methods.values());
     }
 
+    boolean sameResultAs(CallSolver other) {
+        if (!methods.keySet().equals(other.methods.keySet())) {
+            return false;
+        }
+        for (var entry : methods.entrySet()) {
+            MethodState left = entry.getValue();
+            MethodState right = other.methods.get(entry.getKey());
+
+            if (!left.entry.equals(right.entry)|| left.returnSign != right.returnSign || left.returnsNormally != right.returnsNormally || !left.returnHeap.equals(right.returnHeap)) {
+                return false;
+            }
+            //比较IR语句状态
+            for (Stmt stmt : entry.getKey().method().getIR()) {
+                if (!java.util.Objects.equals(left.in.get(stmt), right.in.get(stmt))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void completeAnalysis(MethodState state, Map<Stmt, SignFact> in) {
         state.in = in;
         if (updateReturnSummary(state)) {
@@ -85,22 +109,33 @@ final class CallSolver {
     void transferCall(Invoke call, SignFact fact, MethodState caller) {
         if (!fact.isReachable() || isBenchmarkCall(call)) return;
 
-        JMethod callee = call.getMethodRef().resolve();
-        var callSites = new ArrayList<>(caller.context.callSites());
-        callSites.add(call);
-        if (callSites.size() > CONTEXT_LENGTH) callSites.remove(0);
-        var context = new MethodContext(callee, List.copyOf(callSites));
-        MethodState state = methods.computeIfAbsent(context, MethodState::new);
-        state.callers.add(caller);
+        AnalysisContext calleeContext = caller.context.context().push(call);
+        boolean returnsNormally = false;
+        SignValue returnSign = SignValue.BOTTOM;
+        SignFact returnHeap = new SignFact();
+        returnHeap.markReachable();
 
-        SignFact entry = buildCalleeEntry(call, callee.getIR(), fact);
-        if (state.entry.joinFrom(entry)) enqueue(state);
+        for (JMethod callee : callTargetResolver.resolve(call)) {
+            MethodInstance instance = new MethodInstance(callee, calleeContext);
+            MethodState state = methods.computeIfAbsent(instance, MethodState::new);
+            state.callers.add(caller);
 
-        // Reconsider this call when a normal return becomes known.
-        if (!state.returnsNormally) {
+            SignFact entry = buildCalleeEntry(call, callee.getIR(), fact);
+            if (state.entry.joinFrom(entry)) enqueue(state);
+            if (state.returnsNormally) {
+                returnsNormally = true;
+                returnSign = returnSign.join(state.returnSign);
+                returnHeap.joinHeapFrom(state.returnHeap);
+            } 
+        }
+        if (!returnsNormally) {
             fact.markUnreachable();
-        } else if (call.getResult() != null) {
-            fact.update(call.getResult(), state.returnSign);
+            return;
+        }
+        fact.replaceHeapFrom(returnHeap);
+        Var result = call.getResult();
+        if (result != null && !(result.getType() instanceof ReferenceType)) {
+            fact.update(result, returnSign);
         }
     }
 
@@ -119,10 +154,14 @@ final class CallSolver {
         }
 
         entry.markReachable();
+        entry.joinHeapFrom(callerFact);
         var exp = call.getInvokeExp();
         for (int i = 0; i < exp.getArgCount(); i++) {
             Var argument = exp.getArg(i);
             Var parameter = calleeIR.getParam(i);
+
+            if (parameter.getType() instanceof ReferenceType) continue;
+
             SignValue sign = StmtSolver.operandSign(argument, callerFact);
             if (sign == SignValue.BOTTOM) {
                 entry.markUnreachable();
@@ -134,24 +173,41 @@ final class CallSolver {
     }
 
     private boolean updateReturnSummary(MethodState state) {
-        SignValue returnSign = state.returnSign;
-        boolean returnsNormally = state.returnsNormally;
+        SignValue returnSign = SignValue.BOTTOM;
+        boolean returnsNormally = false;
+        SignFact returnHeap = new SignFact();
         for (var stmt : state.ir()) {
             SignFact fact = state.in.get(stmt);
             if (fact == null || !fact.isReachable() || !(stmt instanceof Return ret)) continue;
-            if (ret.getValue() == null) {
+
+            Var value = ret.getValue();
+            if (value == null || value.getType() instanceof ReferenceType) {
                 returnsNormally = true;
-            } else {
+                returnHeap.markReachable();
+                returnHeap.joinHeapFrom(fact);
+            } 
+            else {
                 SignValue sign = StmtSolver.operandSign(ret.getValue(), fact);
                 if (sign != SignValue.BOTTOM) {
                     returnsNormally = true;
                     returnSign = returnSign.join(sign);
+                    returnHeap.markReachable();
+                    returnHeap.joinHeapFrom(fact);
                 }
             }
         }
-        boolean changed = returnSign != state.returnSign || returnsNormally != state.returnsNormally;
+        boolean changed = returnSign != state.returnSign || returnsNormally != state.returnsNormally || !returnHeap.sameHeapAs(state.returnHeap);
         state.returnSign = returnSign;
         state.returnsNormally = returnsNormally;
+        state.returnHeap = returnHeap;
         return changed;
+    }
+
+    SignFact factBefore(MethodInstance instance, Stmt stmt) {
+        MethodState state = methods.get(instance);
+        if (state == null) {
+            return null;
+        }
+        return state.in().get(stmt);
     }
 }

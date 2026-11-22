@@ -23,6 +23,10 @@ public final class CourseResult {
         answers.put(id, new TreeSet<>(objects).stream().map(Object::toString).collect(Collectors.joining(" ")));
     }
 
+    void mergeFrom(CourseResult other) {
+        answers.putAll(other.answers);
+    }
+    
     public void write() {
         String text = answers.entrySet().stream().map(e -> e.getKey() + ": " + e.getValue() + "\n")
                 .collect(Collectors.joining());
