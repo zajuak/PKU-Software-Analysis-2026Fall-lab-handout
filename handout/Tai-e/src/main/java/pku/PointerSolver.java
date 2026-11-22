@@ -23,6 +23,7 @@ import pascal.taie.ir.exp.InvokeInstanceExp;
 import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.ir.stmt.Return;
 import pascal.taie.ir.exp.NewMultiArray;
+import pascal.taie.ir.stmt.Cast;
 
 public final class PointerSolver {
 
@@ -271,6 +272,10 @@ public final class PointerSolver {
             } 
             else if (stmt instanceof Copy copy && copy.getLValue().getType() instanceof ReferenceType) {
                 addEdge(new Local(context, copy.getRValue()), new Local(context, copy.getLValue()));
+            }
+            else if (stmt instanceof Cast cast && cast.getLValue().getType() instanceof ReferenceType) {
+                Var source = cast.getRValue().getValue();
+                addEdge(new Local(context, source), new Local(context, cast.getLValue()));
             }
             else if (stmt instanceof LoadField load && load.isStatic() && load.getLValue().getType() instanceof ReferenceType) {
                 JField field = load.getFieldRef().resolve();
