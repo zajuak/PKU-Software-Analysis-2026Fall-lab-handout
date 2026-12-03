@@ -5,6 +5,13 @@ import pascal.taie.analysis.ProgramAnalysis;
 import pascal.taie.config.AnalysisConfig;
 import pascal.taie.ir.exp.IntLiteral;
 import pascal.taie.ir.stmt.Invoke;
+import org.sosy_lab.common.configuration.InvalidConfigurationException;
+import org.sosy_lab.java_smt.SolverContextFactory;
+import org.sosy_lab.java_smt.SolverContextFactory.Solvers;
+import org.sosy_lab.java_smt.api.SolverException;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.*;
 import java.util.TreeSet;
 
@@ -28,10 +35,23 @@ public class SymbolicExecution extends ProgramAnalysis<Void> {
         });
         // Replace this baseline with your own state exploration and SMT solving.
         // Merely visiting reach is insufficient: continue to normal entry return.
-        try {
-            Files.write(World.get().getOptions().getOutputFile().toPath(),
-                    ids.stream().map(id -> id + ": unknown").toList());
-        } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+        var world = World.get();
+        var className = world.getOptions().getInputClasses().get(0);
+        var entryClass = world.getClassHierarchy().getClass(className);
+        var entry = entryClass.getDeclaredMethod(entryClass.getSimpleName());
+
+        try (var context = SolverContextFactory.createSolverContext(Solvers.Z3)) {
+            var witnesses = Executor.execute(entry.getIR(), context);
+            var lines = ids.stream().map(id -> id + ": " + witnesses.getOrDefault(id, "unreachable")).toList();
+            Files.write(world.getOptions().getOutputFile().toPath(), lines);
+        } 
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Symbolic execution interrupted", e);
+
+        } catch (InvalidConfigurationException | SolverException | IOException e) {
+            throw new IllegalStateException( "Symbolic execution failed", e);
+        }
         return null;
     }
 }
